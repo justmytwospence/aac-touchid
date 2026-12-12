@@ -64,6 +64,9 @@ enum Command {
     /// Show one approval panel (used by serve).
     #[command(hide = true)]
     Prompt,
+    /// Show one vault credential dialog (used by serve).
+    #[command(hide = true)]
+    Entry,
     /// Print a one-time pairing code (5 minutes) for a new device.
     Pair {
         /// Name to show in approval prompts, e.g. `nuc`.
@@ -140,6 +143,7 @@ fn main() -> ExitCode {
             });
         }
         Command::Prompt => return panel::child_main(),
+        Command::Entry => return panel::entry_main(),
         other => other,
     };
     let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -213,7 +217,7 @@ fn main() -> ExitCode {
             Command::Lock => client(control::Request::Lock, false).await,
             Command::Revoke { name } => client(control::Request::Revoke { name }, false).await,
             Command::Forget => client(control::Request::Forget, false).await,
-            Command::Run { .. } | Command::Prompt => ExitCode::FAILURE,
+            Command::Run { .. } | Command::Prompt | Command::Entry => ExitCode::FAILURE,
         }
     })
 }

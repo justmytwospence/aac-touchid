@@ -19,7 +19,7 @@ use crate::bitwarden::{
     self, Conflict, FieldWrite, Lookup, PasswordWrite, Resolved, TotpWrite, Vault, host_of, wipe,
 };
 use crate::control::{self, Decision, Envelope, Request, Response, Status};
-use crate::dialog;
+use crate::dialog::{self, EntryKind, EntryRequest};
 use crate::grants::{BATCH_WINDOW, Grant, Kind};
 use crate::intent::{self, AddTotp, Intent, NewLogin, Rotate, SaveLogin};
 use crate::panel::{self, Choice, Decision as PanelDecision, Prompt, Row};
@@ -209,30 +209,6 @@ pub fn parse_ask(raw: &str) -> Ask {
     }
 }
 
-/// Mathematical sans-serif bold letters and digits: the system sheet has no
-/// rich text, but these render bold in the system font.
-pub fn bold(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            let base = match c {
-                'A'..='Z' => Some(0x1D5D4 + (c as u32 - 'A' as u32)),
-                'a'..='z' => Some(0x1D5EE + (c as u32 - 'a' as u32)),
-                '0'..='9' => Some(0x1D7EC + (c as u32 - '0' as u32)),
-                _ => None,
-            };
-            base.and_then(char::from_u32).unwrap_or(c)
-        })
-        .collect()
-}
-
-/// Who is asking: `agent (device)` with the agent in bold, or the device in bold.
-pub fn requester(agent: Option<&str>, device: &str) -> String {
-    match agent {
-        Some(a) => format!("{} ({device})", bold(a)),
-        None => bold(device),
-    }
-}
-
 /// `1 min`, `1 h`, `1 h 30 min`.
 pub fn span(d: Duration) -> String {
     let m = d.as_secs() / 60;
@@ -270,7 +246,8 @@ pub enum FieldChange {
     Create,
 }
 
-const NOTE: &str = "Agent and reason are the agent's own words. The device is verified by pairing.";
+pub(crate) const NOTE: &str =
+    "Agent and reason are the agent's own words. The device is verified by pairing.";
 
 fn row(label: &str, value: impl Into<String>) -> Row {
     Row {
@@ -288,6 +265,22 @@ fn who_rows(p: &Pending) -> Vec<Row> {
 
 fn why_row(p: &Pending) -> Row {
     row("Reason", p.why.as_deref().unwrap_or("no reason given"))
+}
+
+fn unlock_rows(p: &Pending, what: &str) -> Vec<Row> {
+    let mut rows = vec![row("Request", what)];
+    rows.extend(who_rows(p));
+    rows.push(why_row(p));
+    rows
+}
+
+fn entry_request(kind: EntryKind, rows: &[Row], retry: Option<String>) -> EntryRequest {
+    EntryRequest {
+        kind,
+        rows: rows.to_vec(),
+        retry,
+        timeout_secs: UNLOCK_DIALOG_TIMEOUT.as_secs(),
+    }
 }
 
 fn item_rows(item: &str, username: Option<&str>) -> Vec<Row> {
@@ -633,8 +626,6 @@ fn release(reply: ReplyTx, credential: CredentialData) {
 struct Pending {
     identity: IdentityFingerprint,
     device: String,
-    /// Who the sheet names: agent (device), or the device.
-    who: String,
     agent: Option<String>,
     why: Option<String>,
 }
@@ -700,27 +691,21 @@ impl Service {
     }
 
     /// Unlock through the native dialog. Returns whether the vault is unlocked.
-    async fn ensure_unlocked(&mut self, who: &str, what: &str, why: Option<&str>) -> bool {
+    async fn ensure_unlocked(&mut self, p: &Pending, what: &str) -> bool {
         if self.vault.is_unlocked() {
             return true;
         }
         if self.unlock_quiet_until.is_some_and(|t| Instant::now() < t) {
             return false;
         }
-        let ask = format!(
-            "{who}\n{}\n{}",
-            bold(what),
-            why.unwrap_or("no reason given")
-        );
-        if self.vault.needs_login().await && !self.log_in(&ask).await {
+        let rows = unlock_rows(p, what);
+        if self.vault.needs_login().await && !self.log_in(&rows).await {
             self.unlock_quiet_until = Some(Instant::now() + UNLOCK_QUIET);
             return false;
         }
-        let mut message =
-            format!("{ask}\n\nEnter your Bitwarden master password to unlock agent requests.");
+        let mut retry = None;
         for _ in 0..3 {
-            let Some(password) =
-                dialog::ask_master_password(message.clone(), UNLOCK_DIALOG_TIMEOUT).await
+            let Some(password) = dialog::ask(entry_request(EntryKind::Unlock, &rows, retry)).await
             else {
                 self.unlock_quiet_until = Some(Instant::now() + UNLOCK_QUIET);
                 return false;
@@ -735,7 +720,7 @@ impl Service {
                 }
                 Err(e) => {
                     warn!("unlock failed: {e}");
-                    message = format!("Unlock failed: {e}\n\n{ask}\n\nTry again.");
+                    retry = Some(format!("Unlock failed: {e}"));
                 }
             }
         }
@@ -744,26 +729,15 @@ impl Service {
     }
 
     /// Log the Bitwarden CLI in with an API key (it cannot decrypt the vault).
-    async fn log_in(&mut self, ask: &str) -> bool {
-        let mut note = String::new();
+    async fn log_in(&mut self, rows: &[Row]) -> bool {
+        let mut retry = None;
         for _ in 0..3 {
-            let Some(id) = dialog::ask(
-                format!("{ask}\n\n{note}The Bitwarden CLI on this Mac is not logged in. Enter your personal API key's client_id (web vault: Settings > Security > Keys > View API key)."),
-                false,
-                "Next",
-                UNLOCK_DIALOG_TIMEOUT,
-            )
-            .await
+            let Some(id) = dialog::ask(entry_request(EntryKind::ClientId, rows, retry)).await
             else {
                 return false;
             };
-            let Some(secret) = dialog::ask(
-                "Enter the API key's client_secret.".to_string(),
-                true,
-                "Log in",
-                UNLOCK_DIALOG_TIMEOUT,
-            )
-            .await
+            let Some(secret) =
+                dialog::ask(entry_request(EntryKind::ClientSecret, rows, None)).await
             else {
                 return false;
             };
@@ -774,7 +748,7 @@ impl Service {
                 }
                 Err(e) => {
                     warn!("bw login failed: {e}");
-                    note = format!("Login failed: {e}\n\n");
+                    retry = Some(format!("Login failed: {e}"));
                 }
             }
         }
@@ -858,7 +832,6 @@ impl Service {
                 };
                 let p = Pending {
                     identity,
-                    who: requester(ask.agent.as_deref(), &device),
                     device,
                     agent: ask.agent,
                     why: ask.why,
@@ -891,7 +864,7 @@ impl Service {
         if !self.vault.is_unlocked() && !self.wait_for_mac(p, what).await {
             return false;
         }
-        if !self.ensure_unlocked(&p.who, what, p.why.as_deref()).await {
+        if !self.ensure_unlocked(p, what).await {
             self.record(&p.device, what, "denied (vault locked)");
             self.quiet.note_denied(p.identity, what);
             return false;
@@ -2432,8 +2405,30 @@ mod tests {
     }
 
     #[test]
-    fn bold_maps_letters_and_digits_only() {
-        assert_eq!(bold("Ab9-"), "\u{1D5D4}\u{1D5EF}\u{1D7F5}-");
+    fn unlock_rows_keep_original_text() {
+        let p = pending(Some("pi · café"), Some("Check 日本語"));
+        assert_eq!(
+            unlock_rows(&p, "GitHub 2FA"),
+            vec![
+                row("Request", "GitHub 2FA"),
+                row("Agent", "pi · café"),
+                row("Device", "nuc"),
+                row("Reason", "Check 日本語"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unlock_rows_show_missing_claims() {
+        assert_eq!(
+            unlock_rows(&pending(None, None), "GitHub"),
+            vec![
+                row("Request", "GitHub"),
+                row("Agent", "not given"),
+                row("Device", "nuc"),
+                row("Reason", "no reason given"),
+            ]
+        );
     }
 
     #[test]
@@ -2449,7 +2444,6 @@ mod tests {
         Pending {
             identity: IdentityKeyPair::generate().identity().fingerprint(),
             device: "nuc".into(),
-            who: requester(agent, "nuc"),
             agent: agent.map(String::from),
             why: why.map(String::from),
         }

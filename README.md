@@ -14,17 +14,21 @@ The request travels end to end encrypted through the Agent Access relay to this 
 
 > **Share a password + 2FA code**
 >
-> Agent: pi · homelab
-> Device: nuc
-> Item: GitHub
-> Username: you@example.com
-> Releases: password + 2FA code
+> Item: **GitHub**<br>
+> Username: you@example.com<br>
+> Releases: **password + 2FA code**
+>
+> Agent: pi · homelab<br>
+> Device: nuc<br>
 > Reason: check gh login
-> Answer within: 0:57
+>
+> Agent and reason are the agent's own words. The device is verified by pairing.
+>
+> Expires in 0:57
 >
 > [Deny]  [Allow once]  [Allow 15 min]  [Allow 1 h]
 
-- Agent and reason are the agent's own words, and the panel says so. The device is verified by pairing.
+- Long requests scroll above the countdown and buttons, so you can review every item without losing sight of the controls.
 - Deny is on Esc. The Allow buttons stay greyed for the first second, so a stray keypress cannot approve, and the panel closes (denied) when the countdown ends. It floats above other windows, plays a sound and shows on every Space.
 - You choose how long to remember the approval. An agent's `remember=` only preselects the matching button (Return); you can still pick Allow once. Writes, `ask:` and pairing offer a single Allow button.
 - Allow is not final: Touch ID (or the Watch) follows, with a short sheet (`Bitwarden is trying to share GitHub with nuc`). If you cancel Touch ID the panel comes back. A click alone never approves, so nothing that can script clicks can approve either.
@@ -218,7 +222,7 @@ Commands:
 
 `serve` also takes `--max-remember-minutes` (default 60) and `--wait-for-mac` (seconds a request waits for a locked or closed Mac, default 50; `aac`'s own request timeout is 120 s).
 
-The vault starts locked. The first request after a restart, 8 hours idle (`--lock-after-hours`) or `lock` shows a native password dialog for your master password, then the approval panel.
+The vault starts locked. The first request after a restart, 8 hours idle (`--lock-after-hours`) or `lock` shows a native macOS dialog for your master password, then the approval panel. If the Bitwarden CLI needs to log in first, separate dialogs ask for your personal API key’s client ID and client secret. Each dialog shows the request, the paired device and a 90-second countdown. Only the client ID is visible as you type.
 
 State (identity key, paired devices) lives in `~/Library/Application Support/aac-touchid` (0700). Override it with `AAC_TOUCHID_STATE_DIR`. Logs go to stderr and never contain secrets.
 
