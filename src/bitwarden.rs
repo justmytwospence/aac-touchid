@@ -633,10 +633,15 @@ impl Vault {
     }
 
     /// Create a login in `folder_id`. Returns the new item's id.
+    /// The URI gets the match detection [`match_for`] chooses.
     pub async fn create_login(&mut self, new: &NewLogin<'_>) -> Result<String, String> {
+        let uri_match = match new.uri {
+            Some(u) => self.match_for_new(u).await?,
+            None => None,
+        };
         let uris: Vec<Value> = new
             .uri
-            .map(|u| serde_json::json!({ "match": null, "uri": u }))
+            .map(|u| serde_json::json!({ "match": uri_match, "uri": u }))
             .into_iter()
             .collect();
         let fields: Vec<Value> = new
@@ -672,6 +677,29 @@ impl Vault {
         wipe(&mut reply);
         checked?;
         id.ok_or_else(|| "bw created an item without an id".to_string())
+    }
+
+    /// The match detection for a new login's URI: [`match_for`] over the
+    /// logins that share its base domain.
+    async fn match_for_new(&mut self, uri: &str) -> Result<Option<u64>, String> {
+        let Some(host) = host_of(uri) else {
+            return Ok(None);
+        };
+        let mut reply = self
+            .call(
+                "GET",
+                &format!("/list/object/items?search={}", pct(&base_domain(&host))),
+                None,
+            )
+            .await?;
+        let checked = self.check(&reply);
+        let chosen = match reply["data"]["data"].as_array() {
+            Some(items) => match_for(uri, items),
+            None => match_for(uri, &[]),
+        };
+        wipe(&mut reply);
+        checked?;
+        Ok(chosen)
     }
 
     /// Store a TOTP seed on a login that has none. Reads the item again
@@ -1133,6 +1161,71 @@ async fn roundtrip(
 /// regular expression (4) and never (5).
 const NOT_A_HOST_MATCH: &[u64] = &[4, 5];
 
+/// Bitwarden URI match detection "Host": the hostname and port must match.
+pub const MATCH_HOST: u64 = 1;
+
+/// Bitwarden URI match detection "Base domain", also what a URI with no
+/// match set uses (Bitwarden's default).
+const MATCH_BASE_DOMAIN: u64 = 0;
+
+/// The base domain Bitwarden matches a host on by default: the registrable
+/// domain by the Public Suffix List (`qbittorrent.example.com` ->
+/// `example.com`, `a.b.co.uk` -> `b.co.uk`), an IP address itself, or the
+/// host itself when it has none.
+pub fn base_domain(host: &str) -> String {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    psl::domain_str(host).unwrap_or(host).to_string()
+}
+
+/// Whether a host is a private network name rather than one on the public
+/// internet: an IP address, a single label (`nas`), or under a suffix the
+/// Public Suffix List does not know (`nuc.lan`, `nas.local`, `x.home.arpa`).
+fn private_host(host: &str) -> bool {
+    host.parse::<std::net::IpAddr>().is_ok()
+        || !host.contains('.')
+        || host.ends_with(".home.arpa")
+        || psl::suffix(host.as_bytes()).is_none_or(|s| !s.is_known())
+}
+
+/// Whether a URI names a port (`https://nas.lan:8443/`).
+fn has_port(uri: &str) -> bool {
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+    rest.split_once(':')
+        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The match detection to give a new login's URI, `None` for Bitwarden's
+/// default (base domain). Base domain suits a service that signs in across
+/// its subdomains (`accounts.google.com`, `mail.google.com`), but where
+/// separate services live on one domain's subdomains (a homelab on
+/// `*.example.com`) it offers every one of their logins on each of them.
+/// So the URI gets Host when:
+///
+/// 1. it names a port: services on one host told apart by port;
+/// 2. its host is a private network name (see [`private_host`]); or
+/// 3. another login in `others` (the vault's logins) has a URI on a
+///    different host with the same base domain (`www.` ignored).
+///
+/// Otherwise it keeps the default.
+pub fn match_for(uri: &str, others: &[Value]) -> Option<u64> {
+    let host = host_of(uri)?;
+    if has_port(uri) || private_host(&host) {
+        return Some(MATCH_HOST);
+    }
+    let base = base_domain(&host);
+    let sibling = others
+        .iter()
+        .filter(|i| i["login"].is_object())
+        .flat_map(|i| i["login"]["uris"].as_array().into_iter().flatten())
+        .filter_map(|u| u["uri"].as_str().and_then(host_of))
+        .any(|h| bare(&h) != bare(&host) && base_domain(&h) == base);
+    sibling.then_some(MATCH_HOST)
+}
+
 /// Hosts a login may be matched on: its URIs' hosts, except URIs set to
 /// never match or to a regular expression.
 fn matching_hosts(item: &Value) -> impl Iterator<Item = String> + '_ {
@@ -1201,7 +1294,9 @@ pub fn host_query(search: &str) -> Option<String> {
 /// 1. Logins with a URI on exactly that host, or named exactly that host
 ///    (`www.` is ignored on both sides).
 /// 2. Only if there are none: logins with a URI on a subdomain of it
-///    (`github.com` finds `gist.github.com`).
+///    (`github.com` finds `gist.github.com`) that matches by base domain,
+///    as Bitwarden would offer it there; a URI set to Host, Exact or
+///    Starts with is only found on its own host.
 ///
 /// More than one login in the first tier that has any is ambiguous. Partial
 /// matches of names, URIs or usernames never count, and URIs set to never
@@ -1213,8 +1308,19 @@ pub fn pick_by_host(items: &[Value], host: &str) -> Pick {
         return exact;
     }
     pick_where(items, |i| {
-        i["login"].is_object() && matching_hosts(i).any(|h| h.ends_with(&dot_q))
+        i["login"].is_object() && base_domain_hosts(i).any(|h| h.ends_with(&dot_q))
     })
+}
+
+/// Hosts of a login's URIs that match by base domain (Bitwarden's default),
+/// the only ones that also match on other hosts of their domain.
+fn base_domain_hosts(item: &Value) -> impl Iterator<Item = String> + '_ {
+    item["login"]["uris"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| u["match"].as_u64().is_none_or(|m| m == MATCH_BASE_DOMAIN))
+        .filter_map(|u| u["uri"].as_str().and_then(host_of))
 }
 
 /// Whether a login is in the first tier for a host: a URI on exactly that
@@ -1414,6 +1520,67 @@ mod tests {
         );
         assert_eq!(pick_by_host(&[gist], "github.com"), Pick::One(0));
         assert_eq!(pick_by_host(&[www], "amazon.com"), Pick::One(0));
+        // A subdomain URI set to Host is found on its own host only.
+        let qb = login(
+            "qBittorrent",
+            &[("https://qbittorrent.example.com", Some(1))],
+        );
+        assert_eq!(
+            pick_by_host(std::slice::from_ref(&qb), "example.com"),
+            Pick::None
+        );
+        assert_eq!(pick_by_host(&[qb], "qbittorrent.example.com"), Pick::One(0));
+    }
+
+    #[test]
+    fn base_domains() {
+        assert_eq!(base_domain("qbittorrent.example.com"), "example.com");
+        assert_eq!(base_domain("example.com"), "example.com");
+        assert_eq!(base_domain("a.b.co.uk"), "b.co.uk");
+        assert_eq!(base_domain("me.github.io"), "me.github.io");
+        assert_eq!(base_domain("192.168.1.5"), "192.168.1.5");
+        assert_eq!(base_domain("sonarr.nuc.lan"), "nuc.lan");
+    }
+
+    #[test]
+    fn ports() {
+        assert!(has_port("https://nas.lan:8443/x"));
+        assert!(has_port("u:p@example.com:80"));
+        assert!(!has_port("https://u:p@example.com/x:1"));
+        assert!(!has_port("https://example.com"));
+        assert!(!has_port("example.com"));
+    }
+
+    #[test]
+    fn new_login_match_detection() {
+        let none: [Value; 0] = [];
+        // A lone public host keeps Bitwarden's default (base domain).
+        assert_eq!(match_for("https://github.com/login", &none), None);
+        assert_eq!(match_for("https://accounts.google.com", &none), None);
+        // A port, or a private network name, gets Host.
+        assert_eq!(match_for("https://example.com:8443", &none), Some(1));
+        assert_eq!(match_for("http://192.168.1.5", &none), Some(1));
+        assert_eq!(match_for("http://nas", &none), Some(1));
+        assert_eq!(match_for("https://sonarr.nuc.lan", &none), Some(1));
+        assert_eq!(match_for("https://x.home.arpa", &none), Some(1));
+        assert_eq!(match_for("no host://", &none), None);
+        // Other services on the same base domain: Host, for the apex too.
+        let siblings = [
+            login("BookBridge", &[("https://bookbridge.example.com", None)]),
+            serde_json::json!({ "type": 2, "name": "note" }),
+        ];
+        assert_eq!(
+            match_for("https://qbittorrent.example.com", &siblings),
+            Some(1)
+        );
+        assert_eq!(match_for("https://example.com", &siblings), Some(1));
+        // The same host (www. ignored), or another domain, is no sibling.
+        let same = [
+            login("Old", &[("https://www.example.com/login", None)]),
+            login("Look-alike", &[("https://example.com.evil.io", None)]),
+            login("UK", &[("https://shop.example.co.uk", None)]),
+        ];
+        assert_eq!(match_for("https://example.com", &same), None);
     }
 
     #[test]
